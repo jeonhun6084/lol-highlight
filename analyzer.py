@@ -39,11 +39,15 @@ class HighlightAnalyzer:
             if progress_callback:
                 progress_callback(p, msg)
 
+        duration = self._get_duration(video_path)
+
         cb(0.0, "오디오 분석 중...")
-        audio = self._analyze_audio(video_path, lambda p: cb(p * 0.30, "오디오 분석 중..."))
+        audio = self._analyze_audio(video_path, duration,
+            lambda p, m: cb(p * 0.30, m))
 
         cb(0.30, "영상 분석 중...")
-        video = self._analyze_video(video_path, lambda p: cb(0.30 + p * 0.70, "영상 분석 중..."))
+        video = self._analyze_video(video_path, duration,
+            lambda p, m: cb(0.30 + p * 0.70, m))
 
         cb(1.0, "분석 완료")
         return self._merge(audio + video)
@@ -88,32 +92,55 @@ class HighlightAnalyzer:
 
     # ── Audio ───────────────────────────────────────────────────────────
 
-    def _analyze_audio(self, video_path: str, progress_cb=None) -> List[HighlightMoment]:
+    def _analyze_audio(self, video_path: str, duration: float = 0.0, progress_cb=None) -> List[HighlightMoment]:
         moments: List[HighlightMoment] = []
         try:
             sr = 22050
+            win_samples = int(sr * 0.5)
+            step_samples = int(sr * 0.1)
+            chunk_bytes = sr * 30 * 2  # 30초씩 스트리밍 (int16 = 2 bytes)
+
             cmd = [
                 "ffmpeg", "-i", video_path,
                 "-vn", "-acodec", "pcm_s16le", "-ar", str(sr), "-ac", "1",
                 "-f", "s16le", "-",
             ]
-            result = subprocess.run(cmd, capture_output=True, timeout=600)
-            if not result.stdout:
-                return []
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
 
-            audio = np.frombuffer(result.stdout, dtype=np.int16).astype(np.float32) / 32768.0
-            if len(audio) == 0:
-                return []
-
-            win = int(sr * 0.5)
-            step = int(sr * 0.1)
             timestamps, rms_vals = [], []
+            leftover = b""
+            global_sample = 0
 
-            for i in range(0, len(audio) - win, step):
-                rms_vals.append(float(np.sqrt(np.mean(audio[i : i + win] ** 2))))
-                timestamps.append(i / sr)
-                if progress_cb and len(rms_vals) % 300 == 0:
-                    progress_cb(i / len(audio))
+            while True:
+                chunk = proc.stdout.read(chunk_bytes)
+                data = leftover + chunk
+
+                if len(data) < win_samples * 2:
+                    if not chunk:
+                        break
+                    leftover = data
+                    continue
+
+                samples = np.frombuffer(data, dtype=np.int16).astype(np.float32) / 32768.0
+                i = 0
+                while i + win_samples <= len(samples):
+                    rms_vals.append(float(np.sqrt(np.mean(samples[i:i + win_samples] ** 2))))
+                    timestamps.append((global_sample + i) / sr)
+                    i += step_samples
+
+                leftover = data[i * 2:]
+                global_sample += i
+
+                if not chunk:
+                    break
+
+                if progress_cb and timestamps:
+                    cur = timestamps[-1]
+                    p = min(0.99, cur / duration) if duration > 0 else 0.0
+                    suffix = f" / {self._fmt_ts(duration)}" if duration > 0 else ""
+                    progress_cb(p, f"오디오 분석 중... {self._fmt_ts(cur)}{suffix}")
+
+            proc.wait()
 
             if not rms_vals:
                 return []
@@ -143,7 +170,7 @@ class HighlightAnalyzer:
 
     # ── Video ───────────────────────────────────────────────────────────
 
-    def _analyze_video(self, video_path: str, progress_cb=None) -> List[HighlightMoment]:
+    def _analyze_video(self, video_path: str, duration: float = 0.0, progress_cb=None) -> List[HighlightMoment]:
         moments: List[HighlightMoment] = []
         cap = cv2.VideoCapture(video_path)
         if not cap.isOpened():
@@ -152,6 +179,9 @@ class HighlightAnalyzer:
         fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
         total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) or 1
         interval = max(1, int(fps * 0.2))  # sample ~5 fps
+
+        face_cam_roi = self._detect_face_cam_roi(cap, fps)
+        cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
 
         prev = None
         frame_idx = 0
@@ -168,7 +198,13 @@ class HighlightAnalyzer:
                 ts = frame_idx / fps
                 small = cv2.resize(frame, (640, 360))
 
-                act = float(np.mean(cv2.absdiff(small, prev)) / 255.0) if prev is not None else 0.0
+                if prev is not None:
+                    diff = cv2.absdiff(small, prev)
+                    if face_cam_roi is not None:
+                        diff[face_cam_roi] = 0
+                    act = float(np.mean(diff) / 255.0)
+                else:
+                    act = 0.0
                 kf = self._score_kill_feed(small)
                 mk = self._score_multikill(small)
 
@@ -179,7 +215,10 @@ class HighlightAnalyzer:
                 prev = small
 
                 if progress_cb and len(timestamps) % 150 == 0:
-                    progress_cb(frame_idx / total)
+                    p = frame_idx / total
+                    suffix = f" / {self._fmt_ts(duration)}" if duration > 0 else ""
+                    cam_tag = " [여캠 제외 중]" if face_cam_roi is not None else ""
+                    progress_cb(p, f"영상 분석 중... {self._fmt_ts(ts)}{suffix}{cam_tag}")
 
             frame_idx += 1
 
@@ -257,6 +296,60 @@ class HighlightAnalyzer:
         return float(max_area) / roi_area if roi_area > 0 else 0.0
 
     # ── Helpers ─────────────────────────────────────────────────────────
+
+    @staticmethod
+    def _detect_face_cam_roi(cap: cv2.VideoCapture, fps: float):
+        """첫 1분을 샘플링해 피부톤이 가장 많은 코너를 여캠 영역으로 반환한다."""
+        h, w = 360, 640
+        ch, cw = int(h * 0.30), int(w * 0.25)
+        corners = {
+            "tl": (slice(0, ch),     slice(0, cw)),
+            "tr": (slice(0, ch),     slice(w - cw, w)),
+            "bl": (slice(h - ch, h), slice(0, cw)),
+            "br": (slice(h - ch, h), slice(w - cw, w)),
+        }
+        skin_sum = {k: 0 for k in corners}
+        interval = max(1, int(fps * 5))  # 5초 간격
+        n, idx = 0, 0
+
+        while n < 12:  # 최대 60초 분량
+            ret, frame = cap.read()
+            if not ret:
+                break
+            if idx % interval == 0:
+                small = cv2.resize(frame, (w, h))
+                hsv = cv2.cvtColor(small, cv2.COLOR_BGR2HSV)
+                s1 = cv2.inRange(hsv, np.array([0,   30, 80]), np.array([25,  170, 255]))
+                s2 = cv2.inRange(hsv, np.array([155, 30, 80]), np.array([180, 170, 255]))
+                skin = cv2.bitwise_or(s1, s2)
+                for name, (rs, cs) in corners.items():
+                    skin_sum[name] += int(np.count_nonzero(skin[rs, cs]))
+                n += 1
+            idx += 1
+
+        if n == 0:
+            return None
+        px = ch * cw
+        ratios = {k: v / (n * px) for k, v in skin_sum.items()}
+        best = max(ratios, key=ratios.get)
+        return corners[best] if ratios[best] >= 0.05 else None
+
+    @staticmethod
+    def _get_duration(video_path: str) -> float:
+        try:
+            res = subprocess.run(
+                ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+                 "-of", "default=noprint_wrappers=1:nokey=1", video_path],
+                capture_output=True, text=True, timeout=30,
+            )
+            return float(res.stdout.strip())
+        except Exception:
+            return 0.0
+
+    @staticmethod
+    def _fmt_ts(sec: float) -> str:
+        h, m, s = int(sec // 3600), int((sec % 3600) // 60), int(sec % 60)
+        return f"{h:02d}:{m:02d}:{s:02d}" if h else f"{m:02d}:{s:02d}"
 
     @staticmethod
     def _smooth(arr: np.ndarray, window: int) -> np.ndarray:
